@@ -523,6 +523,8 @@ void debugCommand(client *c) {
             "    collection refuses client writes (0 restores the default).",
             "SLAB PAUSE-MAINTENANCE|RESUME-MAINTENANCE",
             "    Hold slab maintenance units (running ones finish), or let them run again.",
+            "SLAB HOLD-READS|RELEASE-READS",
+            "    Hold slab reads dispatched off the main thread before they run, or let them run again.",
             "SLEEP <seconds>",
             "    Stop the server for <seconds>. Decimals allowed.",
             "STRINGMATCH-TEST",

@@ -929,13 +929,3 @@ void slabCollInfo(const slabColl *c, slabInfo *out) {
     out->compaction_requested = atomic_load_explicit(&((slabColl *)c)->compact_pending, memory_order_relaxed);
     out->background_queue_depth = atomic_load_explicit(&c->installs_outstanding, memory_order_relaxed);
 }
-
-uint64_t slabCountExact(const slabSnapshot *s) {
-    slabIter *it = slabIterCreate(s, NULL, 0, false);
-    const unsigned char *k, *v;
-    size_t kl, vl;
-    uint64_t n = 0;
-    while (slabIterNext(it, &k, &kl, &v, &vl)) n++;
-    slabIterFree(it);
-    return n;
-}

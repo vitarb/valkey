@@ -150,9 +150,6 @@ bool slabGet(const slabSnapshot *s, const unsigned char *key, size_t klen, const
  * stay valid while it is held. Any thread. */
 void slabMultiGet(const slabSnapshot *s, size_t n, const unsigned char *const *keys, const size_t *klens, const unsigned char **vals, size_t *vlens);
 
-/* The number of live entries, by iterating them all (SLCOUNT EXACT). Any thread. */
-uint64_t slabCountExact(const slabSnapshot *s);
-
 /* Ordered iteration over the live entries of a snapshot, from 'start' (inclusive).
  * 'fork_safe' avoids publishing or waiting for shared state (fork children, forkless
  * saves). */

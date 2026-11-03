@@ -129,7 +129,6 @@ static void checkAll(slabColl *c, rax *m, uint64_t keyspace) {
     ASSERT_FALSE(raxNext(&ri));
     raxStop(&ri);
     slabIterFree(it);
-    ASSERT_EQ(slabCountExact(&s), raxSize(m));
     sds start = sdsempty();
     size_t seen = 0;
     for (;;) {

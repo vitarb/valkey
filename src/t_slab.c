@@ -13,6 +13,7 @@
 #include "slab.h"
 #include "slab_block.h"
 #include "slab_hash.h"
+#include "slab_read.h"
 
 #include <math.h>
 
@@ -199,6 +200,7 @@ static void replyToWaiter(slabWaiter *w, bool timedout) {
 /* Applies finished maintenance and answers the clients waiting for it. Main thread:
  * from the wake pipe and from beforeSleep (a backstop). */
 void slabBeforeSleep(void) {
+    slabReadBeforeSleep();
     slabMaintDrain();
     if (!slab_waiters || listLength(slab_waiters) == 0) return;
     listIter li;
@@ -228,6 +230,12 @@ void slabReplyToBlockedClientTimedOut(client *c) {
             return;
         }
     }
+}
+
+/* Whether 'c' waits in SLFLUSH or SLCOMPACT WAIT, which may time out or be unblocked;
+ * a read off the main thread may not. */
+bool slabBlockedClientMayTimeout(client *c) {
+    return c->bstate->slab_task == NULL;
 }
 
 /* DEBUG SLAB <subcommand>: verification and test hooks. Returns false for an unknown
@@ -262,6 +270,10 @@ bool slabDebugCommand(client *c) {
         slabMaintSetPaused(true);
     } else if (!strcasecmp(sub, "resume-maintenance") && c->argc == 3) {
         slabMaintSetPaused(false);
+    } else if (!strcasecmp(sub, "hold-reads") && c->argc == 3) {
+        slabReadSetHold(true);
+    } else if (!strcasecmp(sub, "release-reads") && c->argc == 3) {
+        slabReadSetHold(false);
     } else {
         return false;
     }
@@ -276,9 +288,10 @@ static long long stat_admission_bypassed;
 void slabResetStats(void) {
     stat_admission_bypassed = 0;
     slabMaintResetStats();
+    slabReadResetStats();
 }
 
-/* The slab part of INFO debug. */
+/* The slab part of INFO debug. Refused client writes are errorstat_SLABBUSY. */
 sds genSlabInfoString(sds info) {
     uint64_t units, installs, fork_waits;
     long long fork_wait_total, fork_wait_max;
@@ -295,11 +308,12 @@ sds genSlabInfoString(sds info) {
                         slabMaintThreads(), slab_waiters ? listLength(slab_waiters) : 0,
                         (unsigned long long)units, (unsigned long long)installs,
                         (unsigned long long)fork_waits, fork_wait_total, fork_wait_max, stat_admission_bypassed);
-    return info;
+    return slabReadInfo(info);
 }
 
 /* unblockClient() for BLOCKED_SLAB: also runs when a waiting client disconnects. */
 void slabUnblockClient(client *c) {
+    slabReadClientGone(c);
     listIter li;
     listNode *ln;
     listRewind(slab_waiters, &li);
@@ -735,10 +749,14 @@ static void replyMultiGet(client *c, slabColl *coll, int first, int count) {
     }
 }
 
-/* SLMGET key k [k ...] */
+/* SLMGET key k [k ...]: large batches off the main thread, the rest inline. */
 void slmgetCommand(client *c) {
     slabColl *coll = lookupCollRead(c, c->argv[1], NULL);
     if (coll == WRONGTYPE) return;
+    if (coll && slabReadAsync(c, (size_t)(c->argc - 2))) {
+        slabReadDispatchMget(c, coll, 2, c->argc - 2);
+        return;
+    }
     replyMultiGet(c, coll, 2, c->argc - 2);
 }
 
@@ -748,7 +766,7 @@ void slmgetCommand(client *c) {
 
 /* Before an ordered read of the whole collection (SLSCAN, SLCOUNT EXACT): sorted, shared
  * runs serve later calls, while a large active memtable would be sorted privately on
- * every call. */
+ * every call (and in one step of a runner off the main thread). */
 static void freezeForOrderedRead(slabColl *coll) {
     slabInfo info;
     slabCollInfo(coll, &info);
@@ -808,50 +826,8 @@ void slscanCommand(client *c) {
         return;
     }
     freezeForOrderedRead(coll);
-    slabSnapshot s;
-    slabSnapshotTake(coll, &s, false);
-    slabIter *it = slabIterCreate(&s, (unsigned char *)start, sdslen(start), false);
-    slabIterSetBudget(it, (uint64_t)count);
-    void *replylen = NULL;
-    addReplyArrayLen(c, 2);
-    /* The cursor goes first, but is known only at the end: buffer the entries. */
-    const unsigned char *k, *v;
-    size_t kl, vl;
-    list *items = listCreate();
-    long long n = 0;
-    bool done = true;
-    while (slabIterNext(it, &k, &kl, &v, &vl)) {
-        if (prefix && (kl < sdslen(prefix) || memcmp(k, prefix, sdslen(prefix)) != 0)) break;
-        listAddNodeTail(items, sdsnewlen(k, kl));
-        if (!novalues) listAddNodeTail(items, sdsnewlen(v, vl));
-        n++;
-    }
-    if (slabIterStoppedOnBudget(it)) {
-        const unsigned char *lk;
-        size_t lkl;
-        slabIterLastKey(it, &lk, &lkl);
-        if (!prefix || (lkl >= sdslen(prefix) && memcmp(lk, prefix, sdslen(prefix)) == 0)) {
-            sds next = sdsnewlen("1", 1);
-            next = sdscatlen(next, lk, lkl);
-            addReplyBulkSds(c, next);
-            done = false;
-        }
-    }
-    if (done) addReplyBulkCBuffer(c, "0", 1);
-    (void)replylen;
-    addReplyArrayLen(c, (long)listLength(items));
-    listIter li;
-    listNode *ln;
-    listRewind(items, &li);
-    while ((ln = listNext(&li))) {
-        sds item = listNodeValue(ln);
-        addReplyBulkCBuffer(c, item, sdslen(item));
-        sdsfree(item);
-    }
-    listRelease(items);
-    slabIterFree(it);
+    slabReadScan(c, coll, start, prefix, count, novalues);
     sdsfree(start);
-    (void)n;
 }
 
 /* SLCOUNT key [EXACT] */
@@ -878,10 +854,9 @@ void slcountCommand(client *c) {
         addReplyLongLong(c, (long long)slabCollCountEstimate(coll));
         return;
     }
+    /* O(n): off the main thread where the client can block, else inline. */
     freezeForOrderedRead(coll);
-    slabSnapshot s;
-    slabSnapshotTake(coll, &s, false);
-    addReplyLongLong(c, (long long)slabCountExact(&s));
+    slabReadCount(c, coll);
 }
 
 /* SLINFO key [FULL]: the size and maintenance state; FULL adds the layout, the
