@@ -664,6 +664,24 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
     }
 } ;# if jemalloc
 
+    test {Slab writes in module calls take the origin of the outer command (AOF load)} {
+        r flushall
+        r config set appendonly yes
+        waitForBgrewriteaof r
+        r slcreate c FLUSH_ENTRIES 1
+        r test.rm_call_replicate slmset c k1 v1
+        r test.rm_call_replicate slmset c k2 v2
+        # Replayed writes apply even past the frozen-memtable cap that refuses client
+        # writes with -SLABBUSY.
+        r debug slab pause-maintenance
+        r debug slab max-frozen-memtables 1
+        r debug loadaof
+        assert_equal v2 [r slget c k2]
+        r debug slab max-frozen-memtables 0
+        r debug slab resume-maintenance
+        r config set appendonly no
+    } {OK} {needs:debug}
+
     test "Unload the module - misc" {
         assert_equal {OK} [r module unload misc]
     }
